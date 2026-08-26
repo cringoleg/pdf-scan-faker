@@ -1,130 +1,115 @@
 #!/usr/bin/env python3
-"""
-fake_scan.py
-
-Render a page from a PDF and make it look like a scanned document.
-
-Dependencies:
-    pip install pymupdf pillow numpy
-
-Example:
-    python fake_scan.py input.pdf --page 1 --output scanned_page.jpg --dpi 220 \
-        --grayscale --blur 0.8 --noise 8 --contrast 1.08 --brightness 0.98 \
-        --paper 12 --shadow 0.12 --rotate 0.7 --jpeg-quality 55 --seed 42
-"""
+"""Turn a complete PDF into a scanned-looking PDF."""
 
 from __future__ import annotations
 
 import argparse
 import sys
+from io import BytesIO
 from pathlib import Path
-from typing import Tuple
+from typing import Sequence
 
-import fitz  # PyMuPDF
 import numpy as np
+import pymupdf
 from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Render one PDF page and add scan-like artifacts."
+        description="Turn every page of a PDF into a scanned-looking PDF."
     )
-    parser.add_argument("pdf", type=Path, help="Input PDF file")
-    parser.add_argument(
-        "-o",
-        "--output",
-        type=Path,
-        default=None,
-        help="Output image path. Default: <pdf_stem>_page_<n>_scan.jpg",
-    )
-    parser.add_argument(
-        "--page",
-        type=int,
-        default=1,
-        help="1-based page number to render (default: 1)",
-    )
+    parser.add_argument("input_pdf", type=Path, help="PDF to process")
+    parser.add_argument("output_pdf", type=Path, help="New PDF to create")
     parser.add_argument(
         "--dpi",
         type=int,
         default=220,
-        help="Render DPI for the PDF page (default: 220)",
+        help="render resolution; higher is sharper and larger (default: 220)",
     )
-
-    # Scan effect controls
-    parser.add_argument(
+    color = parser.add_mutually_exclusive_group()
+    color.add_argument(
         "--grayscale",
+        dest="grayscale",
         action="store_true",
-        help="Convert output to grayscale before adding effects",
+        default=True,
+        help="produce a grayscale scan (default)",
+    )
+    color.add_argument(
+        "--color",
+        dest="grayscale",
+        action="store_false",
+        help="preserve document colors",
     )
     parser.add_argument(
         "--blur",
         type=float,
-        default=0.8,
-        help="Gaussian blur radius in pixels (default: 0.8)",
+        default=0.45,
+        help="Gaussian blur radius in pixels (default: 0.45)",
     )
     parser.add_argument(
         "--noise",
         type=float,
-        default=8.0,
-        help="High-frequency grain/noise strength, roughly std-dev on 0..255 scale (default: 8.0)",
+        default=3.0,
+        help="fine grain strength on the 0-255 color scale (default: 3.0)",
     )
     parser.add_argument(
         "--contrast",
         type=float,
-        default=1.05,
-        help="Contrast multiplier (default: 1.05)",
+        default=1.03,
+        help="contrast multiplier (default: 1.03)",
     )
     parser.add_argument(
         "--brightness",
         type=float,
-        default=0.98,
-        help="Brightness multiplier (default: 0.98)",
+        default=0.99,
+        help="brightness multiplier (default: 0.99)",
     )
     parser.add_argument(
         "--paper",
         type=float,
-        default=12.0,
-        help="Low-frequency paper texture strength on 0..255 scale (default: 12.0)",
+        default=2.5,
+        help="uneven paper/lighting texture strength (default: 2.5)",
     )
     parser.add_argument(
         "--shadow",
         type=float,
-        default=0.12,
-        help="Edge shadow strength, 0.0 to 1.0 (default: 0.12)",
+        default=0.04,
+        help="edge darkening strength from 0 to 1 (default: 0.04)",
     )
     parser.add_argument(
         "--rotate",
         type=float,
-        default=0.6,
-        help="Max random rotation in degrees. Use 0 to disable (default: 0.6)",
+        default=0.28,
+        help="maximum random page rotation in degrees (default: 0.28)",
     )
     parser.add_argument(
         "--threshold",
         type=int,
         default=None,
-        help="Optional black/white threshold (0-255). Example: 170. Disabled by default.",
+        help="optional black/white cutoff from 0 to 255 (disabled by default)",
     )
     parser.add_argument(
         "--jpeg-quality",
         type=int,
-        default=60,
-        help="JPEG quality if output is .jpg/.jpeg (default: 60)",
+        default=72,
+        help="embedded page-image quality from 1 to 95 (default: 72)",
     )
     parser.add_argument(
         "--seed",
         type=int,
         default=None,
-        help="Random seed for reproducible noise/rotation",
+        help="random seed for reproducible noise and rotation",
     )
-
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def validate_args(args: argparse.Namespace) -> None:
-    if not args.pdf.exists():
-        raise FileNotFoundError(f"Input PDF not found: {args.pdf}")
-    if args.page < 1:
-        raise ValueError("--page must be >= 1")
+    if not args.input_pdf.is_file():
+        raise FileNotFoundError(f"Input PDF not found: {args.input_pdf}")
+    if args.output_pdf.suffix.lower() != ".pdf":
+        raise ValueError("Output file must end in .pdf")
+    if args.input_pdf.resolve() == args.output_pdf.resolve():
+        raise ValueError("Input and output must be different files")
     if args.dpi < 36:
         raise ValueError("--dpi is too low; use at least 36")
     if args.blur < 0:
@@ -133,30 +118,24 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("--noise must be >= 0")
     if args.paper < 0:
         raise ValueError("--paper must be >= 0")
+    if args.contrast <= 0:
+        raise ValueError("--contrast must be > 0")
+    if args.brightness <= 0:
+        raise ValueError("--brightness must be > 0")
     if not (0 <= args.shadow <= 1):
         raise ValueError("--shadow must be between 0 and 1")
+    if args.rotate < 0:
+        raise ValueError("--rotate must be >= 0")
     if args.threshold is not None and not (0 <= args.threshold <= 255):
         raise ValueError("--threshold must be between 0 and 255")
     if not (1 <= args.jpeg_quality <= 95):
         raise ValueError("--jpeg-quality must be between 1 and 95")
 
 
-def render_pdf_page(pdf_path: Path, page_num_1_based: int, dpi: int) -> Image.Image:
-    doc = fitz.open(pdf_path)
-    try:
-        if page_num_1_based > len(doc):
-            raise ValueError(
-                f"PDF has {len(doc)} page(s), but --page {page_num_1_based} was requested"
-            )
-        page = doc[page_num_1_based - 1]
-        scale = dpi / 72.0
-        matrix = fitz.Matrix(scale, scale)
-        pix = page.get_pixmap(matrix=matrix, alpha=False)
-        mode = "RGB"
-        image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
-        return image
-    finally:
-        doc.close()
+def render_pdf_page(page: pymupdf.Page, dpi: int) -> Image.Image:
+    scale = dpi / 72.0
+    pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+    return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
 
 
 def _blurred_noise_map(
@@ -166,40 +145,27 @@ def _blurred_noise_map(
     small_factor: int = 16,
     blur_radius: float = 10.0,
 ) -> np.ndarray:
-    """
-    Create smooth, low-frequency noise for paper texture / uneven lighting.
-    Returns an array in roughly -1..1.
-    """
+    """Create smooth low-frequency noise with values around -1 to 1."""
     small_w = max(8, width // small_factor)
     small_h = max(8, height // small_factor)
     arr = rng.normal(0.0, 1.0, size=(small_h, small_w)).astype(np.float32)
-
-    img = Image.fromarray(((arr - arr.min()) / (np.ptp(arr) + 1e-8) * 255).astype(np.uint8), mode="L")
-    img = img.resize((width, height), Image.Resampling.BICUBIC)
+    image = Image.fromarray(
+        ((arr - arr.min()) / (np.ptp(arr) + 1e-8) * 255).astype(np.uint8),
+        mode="L",
+    )
+    image = image.resize((width, height), Image.Resampling.BICUBIC)
     if blur_radius > 0:
-        img = img.filter(ImageFilter.GaussianBlur(radius=blur_radius))
-
-    out = np.asarray(img).astype(np.float32)
-    out = (out - out.mean()) / (out.std() + 1e-6)
-    return out
+        image = image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+    out = np.asarray(image).astype(np.float32)
+    return (out - out.mean()) / (out.std() + 1e-6)
 
 
 def _edge_shadow_mask(width: int, height: int, strength: float) -> np.ndarray:
-    """
-    Create a scanner-like darker edge mask. Values are in 0..1, where 1 means darken fully by strength.
-    """
     x = np.linspace(-1.0, 1.0, width, dtype=np.float32)
     y = np.linspace(-1.0, 1.0, height, dtype=np.float32)
     xx, yy = np.meshgrid(x, y)
-
-    # Distance to nearest border in normalized coordinates.
-    dist_x = 1.0 - np.abs(xx)
-    dist_y = 1.0 - np.abs(yy)
-    dist = np.minimum(dist_x, dist_y)
-
-    # More effect near the borders, fading inward.
-    mask = np.clip((0.12 - dist) / 0.12, 0.0, 1.0)
-    mask = mask ** 1.7
+    distance = np.minimum(1.0 - np.abs(xx), 1.0 - np.abs(yy))
+    mask = np.clip((0.12 - distance) / 0.12, 0.0, 1.0) ** 1.7
     return mask * strength
 
 
@@ -217,115 +183,90 @@ def apply_scan_effect(
     threshold: int | None,
     rng: np.random.Generator,
 ) -> Image.Image:
-    # Slight random page rotation first.
     if rotate > 0:
-        angle = float(rng.uniform(-rotate, rotate))
-        fill = (245, 245, 241)
         image = image.rotate(
-            angle,
+            float(rng.uniform(-rotate, rotate)),
             resample=Image.Resampling.BICUBIC,
-            expand=True,
-            fillcolor=fill,
+            fillcolor=(245, 245, 241),
         )
-
-    if grayscale:
-        image = ImageOps.grayscale(image)
-    else:
-        image = image.convert("RGB")
-
-    # Mild brightness/contrast tweaks.
+    image = ImageOps.grayscale(image) if grayscale else image.convert("RGB")
     image = ImageEnhance.Brightness(image).enhance(brightness)
     image = ImageEnhance.Contrast(image).enhance(contrast)
-
-    # Add slight blur to soften vector-perfect edges.
     if blur > 0:
         image = image.filter(ImageFilter.GaussianBlur(radius=blur))
 
     arr = np.asarray(image).astype(np.float32)
     if arr.ndim == 2:
         arr = arr[:, :, None]
-
-    h, w = arr.shape[:2]
-
-    # Low-frequency "paper texture" / uneven scanner lighting.
+    height, width = arr.shape[:2]
     if paper > 0:
-        texture = _blurred_noise_map(w, h, rng, small_factor=18, blur_radius=14.0)
-        arr += texture[:, :, None] * float(paper)
-
-    # High-frequency grain.
+        texture = _blurred_noise_map(width, height, rng, 18, 14.0)
+        arr += texture[:, :, None] * paper
     if noise > 0:
-        grain = rng.normal(0.0, noise, size=arr.shape).astype(np.float32)
-        arr += grain
-
-    # Darker edges from scanner lid / contact shadow.
+        arr += rng.normal(0.0, noise, size=arr.shape).astype(np.float32)
     if shadow > 0:
-        edge = _edge_shadow_mask(w, h, shadow)
-        arr *= (1.0 - edge[:, :, None])
+        arr *= 1.0 - _edge_shadow_mask(width, height, shadow)[:, :, None]
 
-    # Optional thresholding for a copier/photocopy look.
     if threshold is not None:
-        # Convert to grayscale-like luminance before thresholding.
-        if arr.shape[2] == 3:
-            lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-        else:
-            lum = arr[:, :, 0]
-        bw = np.where(lum >= threshold, 255.0, 0.0).astype(np.uint8)
-        return Image.fromarray(bw, mode="L")
+        luminance = (
+            0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+            if arr.shape[2] == 3
+            else arr[:, :, 0]
+        )
+        return Image.fromarray(
+            np.where(luminance >= threshold, 255, 0).astype(np.uint8), mode="L"
+        )
 
-    # Clamp and restore image mode.
     arr = np.clip(arr, 0, 255).astype(np.uint8)
-    if arr.shape[2] == 1:
-        return Image.fromarray(arr[:, :, 0], mode="L")
-    return Image.fromarray(arr, mode="RGB")
+    return (
+        Image.fromarray(arr[:, :, 0], mode="L")
+        if arr.shape[2] == 1
+        else Image.fromarray(arr, mode="RGB")
+    )
 
 
-def default_output_path(pdf_path: Path, page_num_1_based: int) -> Path:
-    return pdf_path.with_name(f"{pdf_path.stem}_page_{page_num_1_based}_scan.jpg")
+def image_as_jpeg(image: Image.Image, quality: int) -> bytes:
+    data = BytesIO()
+    image.save(data, format="JPEG", quality=quality, optimize=True)
+    return data.getvalue()
 
 
-def save_image(image: Image.Image, output_path: Path, jpeg_quality: int) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    ext = output_path.suffix.lower()
-    if ext in {".jpg", ".jpeg"}:
-        image.save(output_path, quality=jpeg_quality, optimize=True)
-    elif ext == ".png":
-        image.save(output_path, optimize=True)
-    elif ext == ".tif" or ext == ".tiff":
-        image.save(output_path, compression="tiff_deflate")
-    else:
-        raise ValueError(
-            "Unsupported output extension. Use .jpg, .jpeg, .png, .tif, or .tiff"
-        )
+def scan_pdf(args: argparse.Namespace) -> int:
+    rng = np.random.default_rng(args.seed)
+    args.output_pdf.parent.mkdir(parents=True, exist_ok=True)
+    with pymupdf.open(args.input_pdf) as source, pymupdf.open() as output:
+        for page in source:
+            scanned = apply_scan_effect(
+                render_pdf_page(page, args.dpi),
+                grayscale=args.grayscale,
+                blur=args.blur,
+                noise=args.noise,
+                contrast=args.contrast,
+                brightness=args.brightness,
+                paper=args.paper,
+                shadow=args.shadow,
+                rotate=args.rotate,
+                threshold=args.threshold,
+                rng=rng,
+            )
+            target = output.new_page(width=page.rect.width, height=page.rect.height)
+            target.insert_image(
+                target.rect,
+                stream=image_as_jpeg(scanned, args.jpeg_quality),
+                keep_proportion=False,
+            )
+        page_count = len(source)
+        output.save(args.output_pdf, garbage=4, deflate=True)
+    return page_count
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     try:
-        args = parse_args()
+        args = parse_args(argv)
         validate_args(args)
-
-        rng = np.random.default_rng(args.seed)
-
-        image = render_pdf_page(args.pdf, page_num_1_based=args.page, dpi=args.dpi)
-        scanned = apply_scan_effect(
-            image,
-            grayscale=args.grayscale,
-            blur=args.blur,
-            noise=args.noise,
-            contrast=args.contrast,
-            brightness=args.brightness,
-            paper=args.paper,
-            shadow=args.shadow,
-            rotate=args.rotate,
-            threshold=args.threshold,
-            rng=rng,
-        )
-
-        output_path = args.output if args.output is not None else default_output_path(args.pdf, args.page)
-        save_image(scanned, output_path, jpeg_quality=args.jpeg_quality)
-
-        print(f"Saved: {output_path}")
+        page_count = scan_pdf(args)
+        print(f"Saved {page_count} page(s): {args.output_pdf}")
         return 0
-
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

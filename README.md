@@ -1,111 +1,81 @@
-# fake_scan.py
+# pdf-scan-faker
 
-`fake_scan.py` renders a single page from a PDF and applies scan-like artifacts to produce an image that looks closer to a scanned or photocopied document.
+Turn a complete PDF into a new PDF that looks like it was printed and scanned.
 
-## Installation
+## Install
 
-Requires Python 3.9+.
-
-```bash
-pip install -r req.txt
-```
-
-Or install directly:
+Requires Python 3.10+.
 
 ```bash
-pip install pymupdf pillow numpy
+python -m pip install -r requirements.txt
 ```
 
-## Usage
+## Use
 
-Basic:
+The defaults produce a restrained grayscale office-scan look:
 
 ```bash
-python fake_scan.py input.pdf
+python fake_scan.py input.pdf scanned.pdf
 ```
 
-This renders page 1 and writes a JPEG named like:
+The input is left unchanged. Every page is rasterized, processed, and written to
+the output PDF at its original page size.
 
-```text
-input_page_1_scan.jpg
-```
+## Parameters
 
-Specify page and output file:
+| Parameter | Default | What it changes |
+| --- | ---: | --- |
+| `input_pdf` | required | Source PDF. |
+| `output_pdf` | required | New PDF to create; must end in `.pdf`. |
+| `--dpi` | `220` | Render resolution. Higher values improve detail but increase memory use and file size. |
+| `--grayscale` | on | Produce a grayscale scan. This is the default and can be written explicitly. |
+| `--color` | off | Preserve document colors instead of converting to grayscale. |
+| `--blur` | `0.45` | Softens vector-perfect text and lines. `0` disables it. |
+| `--noise` | `3.0` | Adds fine sensor grain on the `0`-`255` color scale. |
+| `--contrast` | `1.03` | Multiplies contrast. `1` leaves it unchanged. |
+| `--brightness` | `0.99` | Multiplies brightness. Values below `1` darken the page. |
+| `--paper` | `2.5` | Adds broad paper texture and uneven scanner lighting. |
+| `--shadow` | `0.04` | Darkens page edges. Valid range: `0`-`1`. |
+| `--rotate` | `0.28` | Maximum random page rotation in degrees. `0` disables it. |
+| `--threshold` | off | Converts pages to pure black and white at the chosen `0`-`255` cutoff. |
+| `--jpeg-quality` | `72` | Compression quality for page images. Lower values add artifacts and reduce file size. |
+| `--seed` | random | Makes noise and rotation reproducible when set to an integer. |
+
+Run `python fake_scan.py --help` for the same options in the terminal.
+
+## Examples
+
+Subtle scan:
 
 ```bash
-python fake_scan.py input.pdf --page 2 --output page2_scan.jpg
+python fake_scan.py input.pdf subtle.pdf --noise 1.5 --paper 1 --blur 0.3 --shadow 0.02
 ```
 
-Typical grayscale scan look:
+More obvious scan:
 
 ```bash
-python fake_scan.py input.pdf \
-  --page 1 \
-  --output scanned.jpg \
-  --dpi 220 \
-  --grayscale \
-  --blur 0.8 \
-  --noise 8 \
-  --contrast 1.08 \
-  --brightness 0.98 \
-  --paper 12 \
-  --shadow 0.12 \
-  --rotate 0.7 \
-  --jpeg-quality 55
+python fake_scan.py input.pdf rough.pdf --noise 5 --paper 4 --blur 0.6 --shadow 0.07 --rotate 0.4 --jpeg-quality 65
 ```
 
-Photocopy-style black and white:
+Color scan:
 
 ```bash
-python fake_scan.py input.pdf \
-  --output copier.png \
-  --grayscale \
-  --threshold 170 \
-  --noise 10 \
-  --blur 1.0
+python fake_scan.py input.pdf color-scan.pdf --color
 ```
 
-Reproducible output:
+Photocopier-style black and white:
 
 ```bash
-python fake_scan.py input.pdf --seed 42
+python fake_scan.py input.pdf copier.pdf --threshold 170 --noise 5 --blur 0.6
 ```
 
-## Options
+Repeatable output:
 
-- `pdf`  
-  Input PDF file.
-- `-o, --output`  
-  Output image path. Supported extensions: `.jpg`, `.jpeg`, `.png`, `.tif`, `.tiff`.
-- `--page`  
-  1-based page number to render. Default: `1`.
-- `--dpi`  
-  Render resolution. Higher values keep more detail. Default: `220`.
-- `--grayscale`  
-  Convert the page to grayscale before effects are applied.
-- `--blur`  
-  Gaussian blur radius in pixels. Softens sharp digital edges. Default: `0.8`.
-- `--noise`  
-  High-frequency grain amount. Default: `8.0`.
-- `--contrast`  
-  Contrast multiplier. Values above `1.0` increase contrast. Default: `1.05`.
-- `--brightness`  
-  Brightness multiplier. Values below `1.0` darken slightly. Default: `0.98`.
-- `--paper`  
-  Low-frequency paper texture and uneven lighting amount. Default: `12.0`.
-- `--shadow`  
-  Edge darkening strength from `0.0` to `1.0`. Default: `0.12`.
-- `--rotate`  
-  Maximum random page rotation in degrees. Use `0` to disable. Default: `0.6`.
-- `--threshold`  
-  Optional black/white threshold from `0` to `255`. Useful for copier-style output.
-- `--jpeg-quality`  
-  JPEG quality from `1` to `95`. Lower values add compression artifacts. Default: `60`.
-- `--seed`  
-  Random seed for repeatable noise and rotation.
+```bash
+python fake_scan.py input.pdf repeatable.pdf --seed 42
+```
 
 ## Notes
 
-- The script processes one page per run.
-- It does not rebuild a PDF; it outputs an image.
-- If `--output` is omitted, the output defaults to `<pdf_stem>_page_<n>_scan.jpg`.
+- The output is image-based, so text selection, links, form fields, and other PDF interactivity are not preserved.
+- Larger PDFs and higher DPI values use more memory because each page is processed as an image.
